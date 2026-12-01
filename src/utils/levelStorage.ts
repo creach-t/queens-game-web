@@ -1,8 +1,29 @@
 import { initializeApp, FirebaseOptions } from "firebase/app";
-import { Auth, getAuth, onAuthStateChanged, signInAnonymously } from "firebase/auth";
+import { Auth, User, getAuth, onAuthStateChanged, signInAnonymously, signInWithEmailAndPassword, signOut } from "firebase/auth";
 import { Database, DatabaseReference, get, getDatabase, ref, push, query, orderByChild, limitToFirst, onValue, onDisconnect } from "firebase/database";
 import { REGION_COLORS } from "../constants";
 import { StoredLevel, GameState, LeaderboardEntry, LeaderboardData, SaveScoreResult, LeaderboardPage, RankedEntry } from "../types/game";
+import { AllLeaderboards, LevelMeta, PresenceEntry, SolvedRecord, UserWin, UsersStats } from "../types/admin";
+
+/** Sur la route /admin on ne force PAS la connexion anonyme : l'admin se connecte en e-mail/mot de passe. */
+const IS_ADMIN_ROUTE =
+  typeof window !== "undefined" &&
+  window.location.pathname.replace(/\/+$/, "") === "/admin";
+
+/** Intervalle de rafraîchissement de la présence (heartbeat), en ms. */
+const PRESENCE_HEARTBEAT_MS = 60_000;
+/**
+ * Fenêtre de fraîcheur : une présence n'est comptée "en ligne" que si son timestamp
+ * a été rafraîchi dans ce délai. Évite de compter les présences fantômes (onglets
+ * fermés brutalement, crashs) qui ne se nettoient jamais côté Firebase.
+ */
+export const PRESENCE_FRESH_MS = 5 * 60_000;
+
+/** Compte uniquement les présences rafraîchies récemment (ignore les fantômes). */
+function countFreshPresence(val: Record<string, { timestamp?: number }>): number {
+  const now = Date.now();
+  return Object.values(val).filter((v) => (v?.timestamp ?? 0) > now - PRESENCE_FRESH_MS).length;
+}
 
 class LevelStorage {
   private db: Database | null = null;
@@ -16,6 +37,7 @@ class LevelStorage {
   private readonly CACHE_DURATION = 30000; // 30 secondes
 
   // Presence tracking
+  private presenceHeartbeat: ReturnType<typeof setInterval> | null = null;
   private presenceUnsubscribe: (() => void) | null = null;
   private userPresenceRef: DatabaseReference | null = null;
   private onlineCountUnsubscribe: (() => void) | null = null;
@@ -46,6 +68,10 @@ class LevelStorage {
       onAuthStateChanged(auth, async (user) => {
         if (user) {
           this.isAuthenticated = true;
+          resolve();
+        } else if (IS_ADMIN_ROUTE) {
+          // Page admin : pas de connexion anonyme, on attend le login e-mail.
+          this.isAuthenticated = false;
           resolve();
         } else {
           try {
@@ -438,6 +464,15 @@ class LevelStorage {
           onDisconnect(this.userPresenceRef).remove();
         }
 
+        // Heartbeat : rafraîchit périodiquement le timestamp tant que l'onglet vit,
+        // pour qu'une vraie session reste "fraîche" et qu'une session morte expire.
+        if (this.presenceHeartbeat) clearInterval(this.presenceHeartbeat);
+        this.presenceHeartbeat = setInterval(() => {
+          if (this.userPresenceRef) {
+            set(this.userPresenceRef, { timestamp: Date.now() }).catch(() => {});
+          }
+        }, PRESENCE_HEARTBEAT_MS);
+
         console.log('[Presence] Utilisateur marqué en ligne');
       }
     });
@@ -469,10 +504,10 @@ class LevelStorage {
 
       const unsubscribe = onValue(presenceRef, (snapshot) => {
         const count = snapshot.exists()
-          ? Object.keys(snapshot.val()).length
+          ? countFreshPresence(snapshot.val())
           : 0;
 
-        console.log(`[Presence] ${count} joueur(s) en ligne`);
+        console.log(`[Presence] ${count} joueur(s) en ligne (frais)`);
         callback(count);
       }, (error) => {
         console.error('[Presence] Erreur listener:', error);
@@ -496,6 +531,12 @@ class LevelStorage {
    * Arrête le suivi de présence
    */
   async stopPresenceTracking(): Promise<void> {
+    // Arrêter le heartbeat
+    if (this.presenceHeartbeat) {
+      clearInterval(this.presenceHeartbeat);
+      this.presenceHeartbeat = null;
+    }
+
     // CRITIQUE: Désabonner le listener AVANT de nullifier la référence
     if (this.presenceUnsubscribe) {
       this.presenceUnsubscribe();
@@ -518,20 +559,31 @@ class LevelStorage {
   /**
    * Incrémente le compteur de parties gagnées
    */
-  async incrementGamesWon(): Promise<void> {
+  async incrementGamesWon(gridSize?: number): Promise<void> {
     if (!this.isAvailable || !this.db) {
       return;
     }
 
     try {
       const { runTransaction } = await import("firebase/database");
-      const statsRef = ref(this.db, "stats/total_games_won");
 
-      await runTransaction(statsRef, (currentValue) => {
-        return (currentValue || 0) + 1;
-      });
-
+      // 1) Compteur global (toujours autorisé, public)
+      await runTransaction(ref(this.db, "stats/total_games_won"), (v) => (v || 0) + 1);
       console.log(`[Stats] Partie gagnée incrémentée`);
+
+      // 2) Attribution au joueur courant (best-effort : requiert les règles
+      //    users/{uid}/games_won). En cas de refus, le compteur global reste correct.
+      const uid = this.auth?.currentUser?.uid;
+      if (uid) {
+        try {
+          await runTransaction(ref(this.db, `users/${uid}/games_won`), (v) => (v || 0) + 1);
+          if (typeof gridSize === "number") {
+            await runTransaction(ref(this.db, `users/${uid}/wins_by_grid/${gridSize}`), (v) => (v || 0) + 1);
+          }
+        } catch (e) {
+          console.warn("[Stats] Attribution de la victoire au joueur impossible (règles à publier ?)", e);
+        }
+      }
     } catch (error) {
       console.error("Erreur incrémentation parties gagnées:", error);
     }
@@ -602,6 +654,204 @@ class LevelStorage {
     } catch (error) {
       console.error("Erreur récupération niveaux résolus:", error);
       return new Set();
+    }
+  }
+
+  // ────────────────────────────────────────────────────────────────────────
+  // ADMIN — authentification e-mail/mot de passe + lectures agrégées
+  // Toutes ces lectures reposent sur les règles Firebase (nœud `admins/{uid}`).
+  // ────────────────────────────────────────────────────────────────────────
+
+  /** Utilisateur Firebase courant (null si déconnecté). */
+  getCurrentUser(): User | null {
+    return this.auth?.currentUser ?? null;
+  }
+
+  /** S'abonne à l'état d'auth Firebase. Renvoie une fonction de désabonnement. */
+  subscribeAuth(callback: (user: User | null) => void): () => void {
+    if (!this.auth) {
+      callback(null);
+      return () => {};
+    }
+    return onAuthStateChanged(this.auth, callback);
+  }
+
+  /** Connexion admin par e-mail / mot de passe. */
+  async adminSignIn(email: string, password: string): Promise<{ ok: boolean; error?: string }> {
+    if (!this.isAvailable || !this.auth) {
+      return { ok: false, error: "Firebase indisponible" };
+    }
+    try {
+      await signInWithEmailAndPassword(this.auth, email, password);
+      this.isAuthenticated = true;
+      return { ok: true };
+    } catch (error: any) {
+      const code = error?.code ?? "";
+      const msg =
+        code === "auth/invalid-credential" || code === "auth/wrong-password" || code === "auth/user-not-found"
+          ? "E-mail ou mot de passe incorrect"
+          : code === "auth/too-many-requests"
+          ? "Trop de tentatives, réessaie plus tard"
+          : "Échec de connexion";
+      return { ok: false, error: msg };
+    }
+  }
+
+  /** Déconnexion de l'admin. */
+  async adminSignOut(): Promise<void> {
+    if (this.auth) {
+      await signOut(this.auth);
+      this.isAuthenticated = false;
+    }
+  }
+
+  /**
+   * Vérifie que l'utilisateur courant est admin (présent dans le nœud `admins`).
+   * Repose sur les règles : seul un admin peut lire `admins/{uid}`.
+   */
+  async checkIsAdmin(): Promise<boolean> {
+    if (!this.isAvailable || !this.db || !this.auth?.currentUser) {
+      return false;
+    }
+    try {
+      const uid = this.auth.currentUser.uid;
+      const snapshot = await get(ref(this.db, `admins/${uid}`));
+      return snapshot.exists() && snapshot.val() !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Lit l'intégralité des leaderboards (grilles 5→12), triés par temps croissant,
+   * chaque entrée enrichie de sa clé et de son rang.
+   */
+  async getAllLeaderboards(): Promise<AllLeaderboards> {
+    const result: AllLeaderboards = {};
+    if (!this.isAvailable || !this.db) return result;
+
+    const sizes = [5, 6, 7, 8, 9, 10, 11, 12];
+    await Promise.all(
+      sizes.map(async (size) => {
+        try {
+          const q = query(ref(this.db!, `leaderboards/grid_${size}`), orderByChild("time"));
+          const snapshot = await get(q);
+          if (!snapshot.exists()) {
+            result[size] = [];
+            return;
+          }
+          const rows: RankedEntry[] = [];
+          snapshot.forEach((child) => {
+            const entry = child.val() as LeaderboardEntry;
+            rows.push({ ...entry, key: child.key as string, rank: 0 });
+          });
+          rows.sort((a, b) => a.time - b.time);
+          rows.forEach((r, i) => (r.rank = i + 1));
+          result[size] = rows;
+        } catch (error) {
+          console.error(`[Admin] Erreur leaderboard grid_${size}:`, error);
+          result[size] = [];
+        }
+      })
+    );
+    return result;
+  }
+
+  /** Lit les métadonnées de tous les niveaux générés en cache (public). */
+  async getAllLevelsMeta(): Promise<LevelMeta[]> {
+    if (!this.isAvailable || !this.db) return [];
+    try {
+      const snapshot = await get(ref(this.db, "generated_levels_v1"));
+      if (!snapshot.exists()) return [];
+      const all = snapshot.val();
+      return Object.entries(all).map(([key, v]) => {
+        const data = v as any;
+        return {
+          key,
+          gridSize: data.gridSize,
+          complexity: data.complexity ?? "unknown",
+          createdAt: data.createdAt ?? 0,
+        };
+      });
+    } catch (error) {
+      console.error("[Admin] Erreur lecture niveaux:", error);
+      return [];
+    }
+  }
+
+  /** S'abonne en temps réel au détail des joueurs connectés (presence). */
+  subscribePresenceDetailed(callback: (entries: PresenceEntry[]) => void): () => void {
+    const db = this.db;
+    if (!this.isAvailable || !db) {
+      callback([]);
+      return () => {};
+    }
+    const presenceRef = ref(db, "presence/users");
+    const unsubscribe = onValue(
+      presenceRef,
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          callback([]);
+          return;
+        }
+        const val = snapshot.val() as Record<string, { timestamp?: number }>;
+        const entries: PresenceEntry[] = Object.entries(val).map(([uid, v]) => ({
+          uid,
+          timestamp: v?.timestamp ?? 0,
+        }));
+        callback(entries);
+      },
+      (error) => {
+        console.error("[Admin] Erreur presence:", error);
+        callback([]);
+      }
+    );
+    return unsubscribe;
+  }
+
+  /**
+   * Lit l'arbre `users` de TOUS les joueurs (réservé admin) en une seule requête :
+   * progression (solved_levels) ET victoires attribuées (games_won / wins_by_grid).
+   * Lecture volumineuse : à déclencher à la demande, pas au chargement.
+   */
+  async getAllUsersStats(): Promise<UsersStats> {
+    if (!this.isAvailable || !this.db || !this.auth?.currentUser) return { solved: [], wins: [] };
+    try {
+      const snapshot = await get(ref(this.db, "users"));
+      if (!snapshot.exists()) return { solved: [], wins: [] };
+
+      const solved: SolvedRecord[] = [];
+      const wins: UserWin[] = [];
+      const users = snapshot.val() as Record<
+        string,
+        {
+          solved_levels?: Record<string, { timestamp?: number }>;
+          games_won?: number;
+          wins_by_grid?: Record<string, number>;
+        }
+      >;
+
+      for (const [uid, data] of Object.entries(users)) {
+        const solvedLevels = data?.solved_levels;
+        if (solvedLevels) {
+          for (const [levelKey, v] of Object.entries(solvedLevels)) {
+            solved.push({ uid, levelKey, timestamp: v?.timestamp ?? 0 });
+          }
+        }
+        const gamesWon = typeof data?.games_won === "number" ? data.games_won : 0;
+        if (gamesWon > 0 || data?.wins_by_grid) {
+          const byGrid: Record<number, number> = {};
+          for (const [size, n] of Object.entries(data?.wins_by_grid ?? {})) {
+            byGrid[Number(size)] = typeof n === "number" ? n : 0;
+          }
+          wins.push({ uid, gamesWon, byGrid });
+        }
+      }
+
+      return { solved, wins };
+    } catch (error) {
+      console.error("[Admin] Erreur lecture users (droits insuffisants ?):", error);
+      throw error;
     }
   }
 

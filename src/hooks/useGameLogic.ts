@@ -109,8 +109,8 @@ export function useGameLogic(initialGridSize?: number) {
       if (!hasIncrementedVictory.current) {
         hasIncrementedVictory.current = true;
 
-        // Incrémenter compteur global
-        levelStorage.incrementGamesWon();
+        // Incrémenter compteur global + attribuer la victoire au joueur
+        levelStorage.incrementGamesWon(gameState.gridSize);
 
         // Marquer niveau comme résolu
         if (gameState.levelKey) {
@@ -118,7 +118,7 @@ export function useGameLogic(initialGridSize?: number) {
         }
       }
     }
-  }, [gameState.isCompleted, gameState.board.length, gameState.levelKey]);
+  }, [gameState.isCompleted, gameState.board.length, gameState.levelKey, gameState.gridSize]);
 
   // Reset guard on new level
   useEffect(() => {
